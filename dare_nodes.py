@@ -77,6 +77,15 @@ def merge_weights(lora, p, lambda_val, scale, strength, count_merged):
 
     return merged_tensors
 
+def pad_or_truncate_tensor(tensor, target_shape):
+    """
+    Pad or truncate a tensor to match the target shape.
+    """
+    padded_tensor = torch.zeros(target_shape, dtype=tensor.dtype, device=tensor.device)
+    slices = tuple(slice(0, min(s, t)) for s, t in zip(tensor.shape, target_shape))
+    padded_tensor[slices] = tensor[slices]
+    return padded_tensor
+
 class DARE_Merge_LoraStack:
 
     @classmethod
@@ -112,7 +121,7 @@ class DARE_Merge_LoraStack:
         lora0 = comfy.utils.load_torch_file(lora_path, safe_load=True)
         weights = {}
         for key in lora0.keys():
-            weights[key]=torch.zeros_like(lora0[key])
+            weights[key] = torch.zeros_like(lora0[key])
 
         # Loop through the list
         for i in range(len(lora_list)):
@@ -122,13 +131,17 @@ class DARE_Merge_LoraStack:
 
             lora_weights = merge_weights(lora, p, lambda_val, 1, strength_model, len(lora_list))
             for key in weights.keys():
-                weights[key] += lora_weights[key]
+                if key in lora_weights:
+                    # Pad or truncate the tensor to match the shape
+                    target_shape = weights[key].shape
+                    lora_weights[key] = pad_or_truncate_tensor(lora_weights[key], target_shape)
+                    weights[key] += lora_weights[key]
 
         if scale > 0:
             weights = apply_spectral_norm(weights, scale)
         for key in weights.keys():
-            if("alpha" in key):
-                weights[key]=torch.ones_like(weights[key])
+            if "alpha" in key:
+                weights[key] = torch.ones_like(weights[key])
 
         return [weights]
 
