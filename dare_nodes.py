@@ -12,6 +12,10 @@ import torch.nn.functional as F
 
 from safetensors.torch import save_file
 
+# Keys that hold a value to use as it is (DoRA magnitudes, a weight's shape, a replacement
+# weight) rather than a delta. A partial or masked value breaks the layer.
+NOT_DELTA_KEYS = (".dora_scale", ".reshape_weight", ".set_weight")
+
 def _L2Normalize(v, eps=1e-12):
     return v/(torch.norm(v) + eps)
 
@@ -115,11 +119,17 @@ class DARE_Merge_LoraStack:
 
             lora_weights = merge_weights(lora, p, lambda_val, 1, strength_model, len(lora_list))
             # LoRAs can cover different layers, so merge every key found in any of them.
-            # A LoRA that lacks a key adds nothing to it.
+            # A LoRA that lacks a key adds nothing to it, except that keys which are not deltas
+            # are only merged if every LoRA has them.
             for key in lora.keys():
                 if key not in weights:
+                    if i > 0 and key.endswith(NOT_DELTA_KEYS):
+                        continue
                     weights[key] = torch.zeros_like(lora_weights[key])
                 weights[key] += lora_weights[key]
+            for key in list(weights.keys()):
+                if key.endswith(NOT_DELTA_KEYS) and key not in lora:
+                    del weights[key]
 
         if scale > 0:
             weights = apply_spectral_norm(weights, scale)

@@ -84,6 +84,45 @@ class MergeLoraStackTest(unittest.TestCase):
                                        for name in order if key in loras[name])
                     torch.testing.assert_close(value, expected)
 
+    def test_keys_that_are_not_deltas_need_every_lora(self):
+        # Adding up or masking a DoRA magnitude, a shape or a replacement weight breaks the
+        # layer, so a stack with a LoRA that lacks one merges as if no LoRA had it
+        regular = make_lora(UNET, seed=1)
+        plain = make_lora(UNET, TEXT, seed=2)
+        extras = {
+            "dora_scale": torch.full((8, 1), 3.0),
+            "reshape_weight": torch.tensor([8, 8]),
+            "set_weight": torch.full((8, 8), 3.0),
+        }
+
+        for name, extra in extras.items():
+            special = {**plain, UNET + "." + name: extra, TEXT + "." + name: extra}
+            for order in (["regular", "special"], ["special", "regular"],
+                          ["special", "regular", "special"]):
+                with self.subTest(key=name, order=order):
+                    stack = [(lora, 1.0, 1.0) for lora in order]
+                    with mock.patch.object(dare_nodes, "apply_dare", lambda delta, p: delta):
+                        merged = self.merge(stack, {"regular": regular, "special": special})
+                        expected = self.merge(stack, {"regular": regular, "special": plain})
+
+                    self.assertEqual(set(merged), set(expected))
+                    for key, value in expected.items():
+                        self.assertTrue(torch.equal(merged[key], value), key)
+
+    def test_dora_scale_in_every_lora_is_merged(self):
+        key = UNET + ".dora_scale"
+        loras = {
+            "a": {**make_lora(UNET, seed=1), key: torch.full((8, 1), 2.0)},
+            "b": {**make_lora(UNET, TEXT, seed=2), key: torch.full((8, 1), 3.0)},
+        }
+
+        for order in ("ab", "ba"):
+            with self.subTest(order=order):
+                with mock.patch.object(dare_nodes, "apply_dare", lambda delta, p: delta):
+                    merged = self.merge([(name, 1.0, 1.0) for name in order], loras)
+
+                torch.testing.assert_close(merged[key], torch.full((8, 1), 1.5 * (2.0 + 3.0)))
+
     def test_matching_layers_merge_as_before(self):
         loras = {"a": make_lora(UNET, TEXT, seed=1), "b": make_lora(UNET, TEXT, seed=2)}
 
