@@ -105,14 +105,7 @@ class DARE_Merge_LoraStack:
         else:
             return [None]
 
-        # Initialise the model and clip
-        lora_name, strength_model, strength_clip = lora_list[0]
-        lora_path = folder_paths.get_full_path("loras", lora_name)
-
-        lora0 = comfy.utils.load_torch_file(lora_path, safe_load=True)
         weights = {}
-        for key in lora0.keys():
-            weights[key]=torch.zeros_like(lora0[key])
 
         # Loop through the list
         for i in range(len(lora_list)):
@@ -121,7 +114,11 @@ class DARE_Merge_LoraStack:
             lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
 
             lora_weights = merge_weights(lora, p, lambda_val, 1, strength_model, len(lora_list))
-            for key in weights.keys():
+            # LoRAs can cover different layers, so merge every key found in any of them.
+            # A LoRA that lacks a key adds nothing to it.
+            for key in lora.keys():
+                if key not in weights:
+                    weights[key] = torch.zeros_like(lora_weights[key])
                 weights[key] += lora_weights[key]
 
         if scale > 0:
