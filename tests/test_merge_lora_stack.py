@@ -85,18 +85,29 @@ class MergeLoraStackTest(unittest.TestCase):
                     torch.testing.assert_close(value, expected)
 
     def test_keys_that_are_not_deltas_need_every_lora(self):
-        # Adding up or masking a DoRA magnitude, a shape or a replacement weight breaks the
-        # layer, so a stack with a LoRA that lacks one merges as if no LoRA had it
+        # Adding up or masking a DoRA magnitude, a shape, a replacement weight or a module's
+        # settings breaks the layer, so a stack with a LoRA that lacks one merges as if no LoRA
+        # had it
         regular = make_lora(UNET, seed=1)
         plain = make_lora(UNET, TEXT, seed=2)
+        settings = torch.tensor(list(b'{"attention": "sdpa"}'), dtype=torch.uint8)
         extras = {
-            "dora_scale": torch.full((8, 1), 3.0),
-            "reshape_weight": torch.tensor([8, 8]),
-            "set_weight": torch.full((8, 8), 3.0),
+            UNET + ".dora_scale": torch.full((8, 1), 3.0),
+            TEXT + ".dora_scale": torch.full((8, 1), 3.0),
+            UNET + ".rescale": torch.ones(8, 1),
+            UNET + ".reshape_weight": torch.tensor([8, 8]),
+            UNET + ".set_weight": torch.full((8, 8), 3.0),
+            "diffusion_model.blocks.0.comfy_attention.config": settings,
+            "diffusion_model.target_embeddings.config": torch.full((3, 8), 3.0),
+            # Control LoRAs as they are in the files, before ComfyUI renames these to set_weight
+            "double_blocks.0.img_attn.norm.query_norm.scale": torch.ones(8),
+            "single_blocks.0.norm.key_norm.scale": torch.ones(8),
+            "video_embedder.weight": torch.full((8, 8), 3.0),
+            "video_embedder.bias": torch.full((8,), 3.0),
         }
 
         for name, extra in extras.items():
-            special = {**plain, UNET + "." + name: extra, TEXT + "." + name: extra}
+            special = {**plain, name: extra}
             for order in (["regular", "special"], ["special", "regular"],
                           ["special", "regular", "special"]):
                 with self.subTest(key=name, order=order):
@@ -108,6 +119,53 @@ class MergeLoraStackTest(unittest.TestCase):
                     self.assertEqual(set(merged), set(expected))
                     for key, value in expected.items():
                         self.assertTrue(torch.equal(merged[key], value), key)
+
+    def test_integer_keys_that_are_not_deltas_are_left_out(self):
+        # A masked and scaled shape or JSON text makes ComfyUI fail when it applies the LoRA
+        plain = make_lora(UNET, seed=1)
+        special = {
+            **plain,
+            UNET + ".reshape_weight": torch.tensor([8, 8]),
+            "diffusion_model.blocks.0.comfy_attention.config": torch.tensor(
+                list(b"{}"), dtype=torch.uint8),
+        }
+
+        for order in (["special"], ["special", "special"]):
+            with self.subTest(order=order):
+                merged = self.merge([(name, 1.0, 1.0) for name in order], {"special": special})
+                self.assertEqual(set(merged), set(plain))
+
+    def test_middle_tensor_needs_every_lora_with_the_layer(self):
+        # Without it the other tensors have different shapes, so ComfyUI can't combine a middle
+        # tensor from one LoRA with a layer that another LoRA has in the plain form
+        formats = {
+            "lora": (["lora_up.weight", "lora_down.weight"], ["lora_mid.weight"]),
+            "loha": (["hada_w1_a", "hada_w1_b", "hada_w2_a", "hada_w2_b"], ["hada_t1", "hada_t2"]),
+            "lokr": (["lokr_w1", "lokr_w2_a", "lokr_w2_b"], ["lokr_t2"]),
+        }
+
+        for name, (common, middle) in formats.items():
+            def layer(layer_name, parts):
+                return {layer_name + "." + part: torch.ones(4, 4) for part in parts}
+
+            loras = {
+                "plain": layer(UNET, common),
+                "tucker": {**layer(UNET, common + middle), **layer(UNET_OTHER, common + middle)},
+                "other": layer(TEXT, common),
+            }
+            for order, kept in ((["plain", "tucker"], [UNET_OTHER]),
+                                (["tucker", "plain"], [UNET_OTHER]),
+                                (["plain", "other", "tucker"], [UNET_OTHER]),
+                                (["other", "tucker", "plain"], [UNET_OTHER]),
+                                (["other", "tucker"], [UNET, UNET_OTHER]),
+                                (["tucker", "tucker"], [UNET, UNET_OTHER])):
+                with self.subTest(format=name, order=order):
+                    merged = self.merge([(lora, 1.0, 1.0) for lora in order], loras)
+
+                    expected = {layer_name + "." + part for layer_name in kept for part in middle}
+                    for lora in order:
+                        expected |= {key for key in loras[lora] if not key.endswith(tuple(middle))}
+                    self.assertEqual(set(merged), expected)
 
     def test_dora_scale_in_every_lora_is_merged(self):
         key = UNET + ".dora_scale"
