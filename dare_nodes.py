@@ -12,6 +12,29 @@ import torch.nn.functional as F
 
 from safetensors.torch import save_file
 
+# Keys that hold a delta, or alpha, in the LoRA formats that ComfyUI loads. Any other key can hold
+# a value to use as it is, such as a DoRA magnitude, a weight's shape, a replacement weight or a
+# module's settings. A partial or masked value breaks the layer, and a large one makes the
+# regularizer shrink every delta to almost nothing.
+DELTA_KEYS = (
+    ".alpha", ".up.weight", ".down.weight", ".lora_up.weight", ".lora_down.weight",
+    ".lora_A", ".lora_B", ".lora_A.weight", ".lora_B.weight",
+    ".lora_A.default.weight", ".lora_B.default.weight",
+    ".hada_w1_a", ".hada_w1_b", ".hada_w2_a", ".hada_w2_b",
+    ".lokr_w1", ".lokr_w1_a", ".lokr_w1_b", ".lokr_w2", ".lokr_w2_a", ".lokr_w2_b",
+    ".a1.weight", ".a2.weight", ".b1.weight", ".b2.weight", ".oft_blocks",
+    ".diff", ".diff_b", ".w_norm", ".b_norm",
+)
+
+# Optional middle tensors of a Tucker decomposition, and a key that every LoRA with such a layer
+# has. The other tensors of the layer have different shapes with and without the middle one.
+TUCKER_KEYS = {
+    ".lora_mid.weight": ".lora_up.weight",
+    ".hada_t1": ".hada_w1_a",
+    ".hada_t2": ".hada_w2_a",
+    ".lokr_t2": ".lokr_w2_a",
+}
+
 def _L2Normalize(v, eps=1e-12):
     return v/(torch.norm(v) + eps)
 
@@ -66,6 +89,20 @@ def apply_spectral_norm(lora_weights, scale):
 
     return lora_weights
 
+def must_have(lora, key):
+    '''
+    Whether the key can only be merged if this LoRA has it too
+    '''
+    for tucker_key, layer_key in TUCKER_KEYS.items():
+        if key.endswith(tucker_key):
+            return key[:-len(tucker_key)] + layer_key in lora
+    if key.endswith(".alpha"):
+        # ComfyUI applies a layer without alpha at full strength. With the alpha of another LoRA
+        # it would divide the layer by the rank.
+        layer = key[:-len("alpha")]
+        return any(other.startswith(layer) for other in lora)
+    return not key.endswith(DELTA_KEYS)
+
 def merge_weights(lora, p, lambda_val, scale, strength, count_merged):
     merged_tensors = {}
     keys = set(lora.keys())
@@ -105,14 +142,7 @@ class DARE_Merge_LoraStack:
         else:
             return [None]
 
-        # Initialise the model and clip
-        lora_name, strength_model, strength_clip = lora_list[0]
-        lora_path = folder_paths.get_full_path("loras", lora_name)
-
-        lora0 = comfy.utils.load_torch_file(lora_path, safe_load=True)
         weights = {}
-        for key in lora0.keys():
-            weights[key]=torch.zeros_like(lora0[key])
 
         # Loop through the list
         for i in range(len(lora_list)):
@@ -121,8 +151,23 @@ class DARE_Merge_LoraStack:
             lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
 
             lora_weights = merge_weights(lora, p, lambda_val, 1, strength_model, len(lora_list))
-            for key in weights.keys():
+            # LoRAs can cover different layers, so merge every key found in any of them.
+            # A LoRA that lacks a key adds nothing to it, except that keys which are not deltas
+            # are only merged if every LoRA has them, and alpha and middle tensors only if every
+            # LoRA with that layer has them.
+            earlier = set(weights.keys())
+            for key in lora.keys():
+                if key not in weights:
+                    if i > 0 and must_have(earlier, key):
+                        continue
+                    # Shapes and encoded settings are integers, which can't be masked and added
+                    if not key.endswith(DELTA_KEYS) and not lora[key].is_floating_point():
+                        continue
+                    weights[key] = torch.zeros_like(lora_weights[key])
                 weights[key] += lora_weights[key]
+            for key in list(weights.keys()):
+                if key not in lora and must_have(lora, key):
+                    del weights[key]
 
         if scale > 0:
             weights = apply_spectral_norm(weights, scale)
