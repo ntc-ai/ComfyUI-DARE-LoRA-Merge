@@ -12,12 +12,19 @@ import torch.nn.functional as F
 
 from safetensors.torch import save_file
 
-# Keys that hold a value to use as it is (DoRA magnitudes, an output multiplier, a weight's
-# shape, a replacement weight, a module's settings) rather than a delta. A partial or masked
-# value breaks the layer. The last three are the names that Flux and MOSS control LoRAs use for
-# replacement weights. ComfyUI only renames those to set_weight after the merge.
-NOT_DELTA_KEYS = (".dora_scale", ".rescale", ".reshape_weight", ".set_weight", ".config",
-                  "_norm.scale", "video_embedder.weight", "video_embedder.bias")
+# Keys that hold a delta, or alpha, in the LoRA formats that ComfyUI loads. Any other key can hold
+# a value to use as it is, such as a DoRA magnitude, a weight's shape, a replacement weight or a
+# module's settings. A partial or masked value breaks the layer, and a large one makes the
+# regularizer shrink every delta to almost nothing.
+DELTA_KEYS = (
+    ".alpha", ".up.weight", ".down.weight", ".lora_up.weight", ".lora_down.weight",
+    ".lora_A", ".lora_B", ".lora_A.weight", ".lora_B.weight",
+    ".lora_A.default.weight", ".lora_B.default.weight",
+    ".hada_w1_a", ".hada_w1_b", ".hada_w2_a", ".hada_w2_b",
+    ".lokr_w1", ".lokr_w1_a", ".lokr_w1_b", ".lokr_w2", ".lokr_w2_a", ".lokr_w2_b",
+    ".a1.weight", ".a2.weight", ".b1.weight", ".b2.weight", ".oft_blocks",
+    ".diff", ".diff_b", ".w_norm", ".b_norm",
+)
 
 # Optional middle tensors of a Tucker decomposition, and a key that every LoRA with such a layer
 # has. The other tensors of the layer have different shapes with and without the middle one.
@@ -86,12 +93,15 @@ def must_have(lora, key):
     '''
     Whether the key can only be merged if this LoRA has it too
     '''
-    if key.endswith(NOT_DELTA_KEYS):
-        return True
     for tucker_key, layer_key in TUCKER_KEYS.items():
         if key.endswith(tucker_key):
             return key[:-len(tucker_key)] + layer_key in lora
-    return False
+    if key.endswith(".alpha"):
+        # ComfyUI applies a layer without alpha at full strength. With the alpha of another LoRA
+        # it would divide the layer by the rank.
+        layer = key[:-len("alpha")]
+        return any(other.startswith(layer) for other in lora)
+    return not key.endswith(DELTA_KEYS)
 
 def merge_weights(lora, p, lambda_val, scale, strength, count_merged):
     merged_tensors = {}
@@ -143,15 +153,15 @@ class DARE_Merge_LoraStack:
             lora_weights = merge_weights(lora, p, lambda_val, 1, strength_model, len(lora_list))
             # LoRAs can cover different layers, so merge every key found in any of them.
             # A LoRA that lacks a key adds nothing to it, except that keys which are not deltas
-            # are only merged if every LoRA has them, and middle tensors only if every LoRA with
-            # that layer has them.
+            # are only merged if every LoRA has them, and alpha and middle tensors only if every
+            # LoRA with that layer has them.
             earlier = set(weights.keys())
             for key in lora.keys():
                 if key not in weights:
                     if i > 0 and must_have(earlier, key):
                         continue
                     # Shapes and encoded settings are integers, which can't be masked and added
-                    if key.endswith(NOT_DELTA_KEYS) and not lora[key].is_floating_point():
+                    if not key.endswith(DELTA_KEYS) and not lora[key].is_floating_point():
                         continue
                     weights[key] = torch.zeros_like(lora_weights[key])
                 weights[key] += lora_weights[key]

@@ -94,6 +94,8 @@ class MergeLoraStackTest(unittest.TestCase):
         extras = {
             UNET + ".dora_scale": torch.full((8, 1), 3.0),
             TEXT + ".dora_scale": torch.full((8, 1), 3.0),
+            # The same magnitude as PEFT and diffusers name it, which ComfyUI doesn't load
+            UNET + ".lora_magnitude_vector": torch.full((8,), 3.0),
             UNET + ".rescale": torch.ones(8, 1),
             UNET + ".reshape_weight": torch.tensor([8, 8]),
             UNET + ".set_weight": torch.full((8, 8), 3.0),
@@ -104,6 +106,8 @@ class MergeLoraStackTest(unittest.TestCase):
             "single_blocks.0.norm.key_norm.scale": torch.ones(8),
             "video_embedder.weight": torch.full((8, 8), 3.0),
             "video_embedder.bias": torch.full((8,), 3.0),
+            # Whole weights that a trainer saved next to the LoRA
+            "unet.x_embedder.weight": torch.full((8, 8), 3.0),
         }
 
         for name, extra in extras.items():
@@ -166,6 +170,25 @@ class MergeLoraStackTest(unittest.TestCase):
                     for lora in order:
                         expected |= {key for key in loras[lora] if not key.endswith(tuple(middle))}
                     self.assertEqual(set(merged), expected)
+
+    def test_alpha_needs_every_lora_with_the_layer(self):
+        # ComfyUI applies a layer without alpha at full strength, and the node sets alpha to 1
+        def without_alpha(lora):
+            return {key: value for key, value in lora.items() if not key.endswith(".alpha")}
+
+        loras = {
+            "with": make_lora(UNET, UNET_OTHER, seed=1),
+            "without": without_alpha(make_lora(UNET, TEXT, seed=2)),
+        }
+        for order in (["with", "without"], ["without", "with"], ["with", "without", "with"],
+                      ["without", "with", "with"]):
+            with self.subTest(order=order):
+                merged = self.merge([(name, 1.0, 1.0) for name in order], loras)
+
+                self.assertEqual({key for key in merged if key.endswith(".alpha")},
+                                 {UNET_OTHER + ".alpha"})
+                self.assertEqual(without_alpha(merged).keys(),
+                                 without_alpha(loras["with"]).keys() | loras["without"].keys())
 
     def test_dora_scale_in_every_lora_is_merged(self):
         key = UNET + ".dora_scale"
